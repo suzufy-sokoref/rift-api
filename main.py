@@ -54,9 +54,11 @@ def init_db():
                         elo_change_p1 INT,
                         elo_change_p2 INT,
                         created_at TIMESTAMP DEFAULT NOW(),
-                        confirmed_at TIMESTAMP
+                        confirmed_at TIMESTAMP,
+                        screenshot TEXT
                     );
                 """)
+                cur.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS screenshot TEXT;")
             conn.commit()
     except Exception as e:
         print("DB init error:", e)
@@ -77,6 +79,7 @@ class MatchSubmit(BaseModel):
     player1_id: int
     player2_tag: str
     result: str
+    screenshot: str | None = None
 
 
 class AdminAction(BaseModel):
@@ -98,9 +101,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "0.4", "db": True}
+        return {"message": "RIFT API работает", "version": "0.5", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "0.4", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "0.5", "db": False, "error": str(e)}
 
 
 @app.post("/api/register")
@@ -147,6 +150,9 @@ def match_submit(data: MatchSubmit):
     if data.result not in ("win", "lose"):
         return {"status": "error", "message": "Результат должен быть win или lose"}
 
+    if not data.screenshot or len(data.screenshot) < 100:
+        return {"status": "error", "message": "Прикрепи скриншот результата"}
+
     tag = _normalize_tag(data.player2_tag)
 
     with get_conn() as conn:
@@ -164,13 +170,14 @@ def match_submit(data: MatchSubmit):
                 return {"status": "error", "message": "Нельзя подать матч против самого себя"}
 
             cur.execute("""
-                INSERT INTO matches (mode, player1_id, player2_id, player1_result, status)
-                VALUES ('duel', %s, %s, %s, 'pending')
+                INSERT INTO matches (mode, player1_id, player2_id, player1_result, status, screenshot)
+                VALUES ('duel', %s, %s, %s, 'pending', %s)
                 RETURNING *;
-            """, (data.player1_id, p2["telegram_id"], data.result))
+            """, (data.player1_id, p2["telegram_id"], data.result, data.screenshot))
             match = cur.fetchone()
         conn.commit()
 
+    match.pop("screenshot", None)
     return {
         "status": "ok",
         "match": match,
@@ -194,6 +201,8 @@ def player_matches(telegram_id: int):
                 LIMIT 30
             """, (telegram_id, telegram_id))
             rows = cur.fetchall()
+    for r in rows:
+        r.pop("screenshot", None)
     return {"matches": rows}
 
 
@@ -216,7 +225,9 @@ def admin_pending(admin_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT m.*,
+                SELECT m.id, m.mode, m.player1_id, m.player2_id, m.player1_result,
+                       m.status, m.created_at, m.confirmed_at,
+                       (m.screenshot IS NOT NULL) AS has_screenshot,
                        p1.bs_nick AS p1_nick, p1.bs_tag AS p1_tag,
                        p2.bs_nick AS p2_nick, p2.bs_tag AS p2_tag
                 FROM matches m
@@ -227,6 +238,21 @@ def admin_pending(admin_id: int):
             """)
             rows = cur.fetchall()
     return {"status": "ok", "matches": rows}
+
+
+@app.get("/api/admin/screenshot/{match_id}")
+def admin_screenshot(match_id: int, admin_id: int):
+    ok, err = _check_admin(admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT screenshot FROM matches WHERE id = %s", (match_id,))
+            row = cur.fetchone()
+    if not row or not row.get("screenshot"):
+        return {"status": "error", "message": "Скриншот не найден"}
+    return {"status": "ok", "screenshot": row["screenshot"]}
 
 
 @app.post("/api/admin/confirm")
