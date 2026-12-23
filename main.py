@@ -4,6 +4,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from typing import List, Optional
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -28,37 +29,34 @@ def init_db():
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS players (
+                    CREATE TABLE IF NOT EXISTS tournaments (
                         id SERIAL PRIMARY KEY,
-                        telegram_id BIGINT UNIQUE NOT NULL,
-                        username TEXT,
-                        first_name TEXT,
-                        bs_nick TEXT,
-                        bs_tag TEXT,
-                        duel_elo INT NOT NULL DEFAULT 0,
-                        showdown_elo INT NOT NULL DEFAULT 0,
-                        wins_duel INT NOT NULL DEFAULT 0,
-                        losses_duel INT NOT NULL DEFAULT 0,
-                        matches_duel INT NOT NULL DEFAULT 0,
-                        created_at TIMESTAMP DEFAULT NOW()
+                        title TEXT NOT NULL,
+                        entry_fee INT NOT NULL DEFAULT 100,
+                        prize_pool INT NOT NULL DEFAULT 720,
+                        commission_percent INT NOT NULL DEFAULT 20,
+                        status TEXT NOT NULL DEFAULT 'open',
+                        created_at TIMESTAMP DEFAULT NOW(),
+                        finished_at TIMESTAMP
                     );
                 """)
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS matches (
+                    CREATE TABLE IF NOT EXISTS tournament_participants (
                         id SERIAL PRIMARY KEY,
-                        mode TEXT NOT NULL DEFAULT 'duel',
-                        player1_id BIGINT NOT NULL,
-                        player2_id BIGINT NOT NULL,
-                        player1_result TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'pending',
-                        elo_change_p1 INT,
-                        elo_change_p2 INT,
-                        created_at TIMESTAMP DEFAULT NOW(),
-                        confirmed_at TIMESTAMP,
-                        screenshot TEXT
+                        tournament_id INT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+                        telegram_id BIGINT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending_payment',
+                        payment_sender_name TEXT,
+                        place INT,
+                        prize INT NOT NULL DEFAULT 0,
+                        is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                        joined_at TIMESTAMP DEFAULT NOW(),
+                        paid_at TIMESTAMP,
+                        UNIQUE(tournament_id, telegram_id)
                     );
                 """)
-                cur.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS screenshot TEXT;")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tp_tournament ON tournament_participants(tournament_id);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tp_telegram ON tournament_participants(telegram_id);")
             conn.commit()
     except Exception as e:
         print("DB init error:", e)
@@ -69,29 +67,47 @@ init_db()
 
 class RegisterData(BaseModel):
     telegram_id: int
-    username: str | None = None
-    first_name: str | None = None
+    username: Optional[str] = None
+    first_name: Optional[str] = None
     bs_nick: str
     bs_tag: str
 
 
-class MatchSubmit(BaseModel):
-    player1_id: int
-    player2_tag: str
-    result: str
-    screenshot: str | None = None
+class JoinData(BaseModel):
+    telegram_id: int
+    payment_sender_name: Optional[str] = None
 
 
-class AdminAction(BaseModel):
-    match_id: int
+class CreateTournamentData(BaseModel):
     admin_id: int
+    title: str
+    entry_fee: int = 100
+    prize_pool: int = 720
+    commission_percent: int = 20
 
 
-def _normalize_tag(tag: str) -> str:
-    tag = tag.strip().upper()
-    if tag and not tag.startswith("#"):
-        tag = "#" + tag
-    return tag
+class ParticipantAction(BaseModel):
+    admin_id: int
+    participant_id: int
+
+
+class ResultItem(BaseModel):
+    telegram_id: int
+    place: int
+    prize: int = 0
+
+
+class ResultData(BaseModel):
+    admin_id: int
+    results: List[ResultItem]
+
+
+def _check_admin(admin_id: int):
+    if ADMIN_ID == 0:
+        return False, "ADMIN_ID не настроен"
+    if admin_id != ADMIN_ID:
+        return False, "Нет прав"
+    return True, None
 
 
 @app.get("/api/hello")
@@ -101,9 +117,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "0.5", "db": True}
+        return {"message": "RIFT API работает", "version": "1.0", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "0.5", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "1.0", "db": False, "error": str(e)}
 
 
 @app.post("/api/register")
@@ -125,223 +141,287 @@ def register(data: RegisterData):
     return {"status": "ok", "player": player}
 
 
+def _player_stats(cur, telegram_id: int):
+    cur.execute("""
+        SELECT
+            COUNT(*) FILTER (WHERE place IS NOT NULL) AS tournaments_played,
+            COUNT(*) FILTER (WHERE place <= 3) AS top3_count,
+            COALESCE(SUM(prize), 0) AS total_earned
+        FROM tournament_participants
+        WHERE telegram_id = %s AND status = 'paid'
+    """, (telegram_id,))
+    row = cur.fetchone()
+    played = row["tournaments_played"] or 0
+    top3 = row["top3_count"] or 0
+    earned = int(row["total_earned"] or 0)
+    top3_percent = round(top3 * 100.0 / played, 1) if played > 0 else 0
+    return {
+        "tournaments_played": played,
+        "top3_count": top3,
+        "top3_percent": top3_percent,
+        "total_earned": earned,
+    }
+
+
 @app.get("/api/player/{telegram_id}")
 def get_player(telegram_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM players WHERE telegram_id = %s", (telegram_id,))
             player = cur.fetchone()
-    if not player:
-        return {"status": "not_found"}
-    return {"status": "ok", "player": player}
+            if not player:
+                return {"status": "not_found"}
+            stats = _player_stats(cur, telegram_id)
+    return {"status": "ok", "player": player, "stats": stats}
 
 
-@app.get("/api/players")
-def get_players():
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM players ORDER BY duel_elo DESC LIMIT 20")
-            players = cur.fetchall()
-    return {"players": players}
-
-
-@app.post("/api/match/submit")
-def match_submit(data: MatchSubmit):
-    if data.result not in ("win", "lose"):
-        return {"status": "error", "message": "Результат должен быть win или lose"}
-
-    if not data.screenshot or len(data.screenshot) < 100:
-        return {"status": "error", "message": "Прикрепи скриншот результата"}
-
-    tag = _normalize_tag(data.player2_tag)
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (data.player1_id,))
-            p1 = cur.fetchone()
-            if not p1:
-                return {"status": "error", "message": "Игрок не найден. Сначала зарегистрируйся."}
-
-            cur.execute("SELECT * FROM players WHERE UPPER(bs_tag) = UPPER(%s)", (tag,))
-            p2 = cur.fetchone()
-            if not p2:
-                return {"status": "error", "message": "Соперник с тегом " + tag + " не найден в RIFT"}
-            if p2["telegram_id"] == data.player1_id:
-                return {"status": "error", "message": "Нельзя подать матч против самого себя"}
-
-            cur.execute("""
-                INSERT INTO matches (mode, player1_id, player2_id, player1_result, status, screenshot)
-                VALUES ('duel', %s, %s, %s, 'pending', %s)
-                RETURNING *;
-            """, (data.player1_id, p2["telegram_id"], data.result, data.screenshot))
-            match = cur.fetchone()
-        conn.commit()
-
-    match.pop("screenshot", None)
-    return {
-        "status": "ok",
-        "match": match,
-        "player2": {"bs_nick": p2["bs_nick"], "bs_tag": p2["bs_tag"]}
-    }
-
-
-@app.get("/api/matches/{telegram_id}")
-def player_matches(telegram_id: int):
+@app.get("/api/ranking")
+def get_ranking():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT m.*,
-                       p1.bs_nick AS p1_nick, p1.bs_tag AS p1_tag,
-                       p2.bs_nick AS p2_nick, p2.bs_tag AS p2_tag
-                FROM matches m
-                JOIN players p1 ON p1.telegram_id = m.player1_id
-                JOIN players p2 ON p2.telegram_id = m.player2_id
-                WHERE m.player1_id = %s OR m.player2_id = %s
-                ORDER BY m.created_at DESC
-                LIMIT 30
-            """, (telegram_id, telegram_id))
-            rows = cur.fetchall()
-    for r in rows:
-        r.pop("screenshot", None)
-    return {"matches": rows}
-
-
-# ============ ADMIN ============
-
-def _check_admin(admin_id: int):
-    if ADMIN_ID == 0:
-        return False, "ADMIN_ID не настроен на сервере"
-    if admin_id != ADMIN_ID:
-        return False, "Нет прав"
-    return True, None
-
-
-@app.get("/api/admin/pending")
-def admin_pending(admin_id: int):
-    ok, err = _check_admin(admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT m.id, m.mode, m.player1_id, m.player2_id, m.player1_result,
-                       m.status, m.created_at, m.confirmed_at,
-                       (m.screenshot IS NOT NULL) AS has_screenshot,
-                       p1.bs_nick AS p1_nick, p1.bs_tag AS p1_tag,
-                       p2.bs_nick AS p2_nick, p2.bs_tag AS p2_tag
-                FROM matches m
-                JOIN players p1 ON p1.telegram_id = m.player1_id
-                JOIN players p2 ON p2.telegram_id = m.player2_id
-                WHERE m.status = 'pending'
-                ORDER BY m.created_at ASC
+                SELECT p.telegram_id, p.bs_nick, p.bs_tag,
+                       COUNT(tp.id) FILTER (WHERE tp.place IS NOT NULL) AS tournaments_played,
+                       COUNT(tp.id) FILTER (WHERE tp.place <= 3) AS top3_count,
+                       COALESCE(SUM(tp.prize), 0) AS total_earned
+                FROM players p
+                LEFT JOIN tournament_participants tp
+                    ON tp.telegram_id = p.telegram_id AND tp.status = 'paid'
+                GROUP BY p.telegram_id, p.bs_nick, p.bs_tag
+                HAVING COUNT(tp.id) FILTER (WHERE tp.place IS NOT NULL) > 0
+                ORDER BY total_earned DESC, top3_count DESC
+                LIMIT 50
             """)
             rows = cur.fetchall()
-    return {"status": "ok", "matches": rows}
+    result = []
+    for i, r in enumerate(rows):
+        played = r["tournaments_played"] or 0
+        top3 = r["top3_count"] or 0
+        top3_percent = round(top3 * 100.0 / played, 1) if played > 0 else 0
+        result.append({
+            "position": i + 1,
+            "telegram_id": r["telegram_id"],
+            "bs_nick": r["bs_nick"],
+            "bs_tag": r["bs_tag"],
+            "tournaments_played": played,
+            "top3_count": top3,
+            "top3_percent": top3_percent,
+            "total_earned": int(r["total_earned"] or 0),
+        })
+    return {"ranking": result}
 
 
-@app.get("/api/admin/screenshot/{match_id}")
-def admin_screenshot(match_id: int, admin_id: int):
+@app.get("/api/tournaments")
+def list_tournaments():
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT t.*,
+                       (SELECT COUNT(*) FROM tournament_participants tp
+                        WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
+                       (SELECT COUNT(*) FROM tournament_participants tp
+                        WHERE tp.tournament_id = t.id AND tp.status = 'pending_payment') AS pending_count
+                FROM tournaments t
+                ORDER BY
+                    CASE WHEN t.status = 'open' THEN 0 ELSE 1 END,
+                    t.created_at DESC
+                LIMIT 20
+            """)
+            rows = cur.fetchall()
+    return {"tournaments": rows}
+
+
+@app.get("/api/tournaments/{tournament_id}")
+def get_tournament(tournament_id: int):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (tournament_id,))
+            tournament = cur.fetchone()
+            if not tournament:
+                return {"status": "error", "message": "Турнир не найден"}
+
+            cur.execute("""
+                SELECT tp.*, p.bs_nick, p.bs_tag
+                FROM tournament_participants tp
+                JOIN players p ON p.telegram_id = tp.telegram_id
+                WHERE tp.tournament_id = %s
+                ORDER BY tp.place NULLS LAST, tp.prize DESC, tp.joined_at ASC
+            """, (tournament_id,))
+            participants = cur.fetchall()
+    return {"status": "ok", "tournament": tournament, "participants": participants}
+
+
+@app.post("/api/tournaments/{tournament_id}/join")
+def join_tournament(tournament_id: int, data: JoinData):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (tournament_id,))
+            tournament = cur.fetchone()
+            if not tournament:
+                return {"status": "error", "message": "Турнир не найден"}
+            if tournament["status"] != "open":
+                return {"status": "error", "message": "Турнир уже не принимает заявки"}
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM tournament_participants WHERE tournament_id = %s AND status = 'paid'", (tournament_id,))
+            paid_count = cur.fetchone()["cnt"]
+            if paid_count >= 10:
+                return {"status": "error", "message": "Турнир заполнен"}
+
+            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (data.telegram_id,))
+            if not cur.fetchone():
+                return {"status": "error", "message": "Сначала зарегистрируйся"}
+
+            cur.execute("SELECT * FROM tournament_participants WHERE tournament_id = %s AND telegram_id = %s", (tournament_id, data.telegram_id))
+            if cur.fetchone():
+                return {"status": "error", "message": "Ты уже записан на этот турнир"}
+
+            is_admin = (data.telegram_id == ADMIN_ID)
+
+            if is_admin:
+                cur.execute("""
+                    INSERT INTO tournament_participants
+                        (tournament_id, telegram_id, status, is_admin, paid_at)
+                    VALUES (%s, %s, 'paid', TRUE, NOW())
+                    RETURNING *;
+                """, (tournament_id, data.telegram_id))
+            else:
+                if not data.payment_sender_name or len(data.payment_sender_name.strip()) < 2:
+                    return {"status": "error", "message": "Укажи имя и первую букву фамилии отправителя перевода"}
+                cur.execute("""
+                    INSERT INTO tournament_participants
+                        (tournament_id, telegram_id, status, payment_sender_name)
+                    VALUES (%s, %s, 'pending_payment', %s)
+                    RETURNING *;
+                """, (tournament_id, data.telegram_id, data.payment_sender_name.strip()))
+
+            participant = cur.fetchone()
+        conn.commit()
+    return {"status": "ok", "participant": participant}
+
+
+@app.post("/api/admin/tournaments/create")
+def admin_create_tournament(data: CreateTournamentData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO tournaments (title, entry_fee, prize_pool, commission_percent, status)
+                VALUES (%s, %s, %s, %s, 'open')
+                RETURNING *;
+            """, (data.title.strip(), data.entry_fee, data.prize_pool, data.commission_percent))
+            tournament = cur.fetchone()
+        conn.commit()
+    return {"status": "ok", "tournament": tournament}
+
+
+@app.get("/api/admin/tournaments")
+def admin_list_tournaments(admin_id: int):
     ok, err = _check_admin(admin_id)
     if not ok:
         return {"status": "error", "message": err}
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT screenshot FROM matches WHERE id = %s", (match_id,))
+            cur.execute("""
+                SELECT t.*,
+                       (SELECT COUNT(*) FROM tournament_participants tp
+                        WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
+                       (SELECT COUNT(*) FROM tournament_participants tp
+                        WHERE tp.tournament_id = t.id AND tp.status = 'pending_payment') AS pending_count
+                FROM tournaments t
+                ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END, t.created_at DESC
+                LIMIT 30
+            """)
+            rows = cur.fetchall()
+    return {"status": "ok", "tournaments": rows}
+
+
+@app.get("/api/admin/tournaments/{tournament_id}/participants")
+def admin_tournament_participants(tournament_id: int, admin_id: int):
+    ok, err = _check_admin(admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT tp.*, p.bs_nick, p.bs_tag
+                FROM tournament_participants tp
+                JOIN players p ON p.telegram_id = tp.telegram_id
+                WHERE tp.tournament_id = %s
+                ORDER BY CASE WHEN tp.status = 'pending_payment' THEN 0 ELSE 1 END, tp.joined_at ASC
+            """, (tournament_id,))
+            rows = cur.fetchall()
+    return {"status": "ok", "participants": rows}
+
+
+@app.post("/api/admin/tournaments/approve")
+def admin_approve(data: ParticipantAction):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournament_participants WHERE id = %s AND status = 'pending_payment'", (data.participant_id,))
+            participant = cur.fetchone()
+            if not participant:
+                return {"status": "error", "message": "Заявка не найдена или уже оплачена"}
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM tournament_participants WHERE tournament_id = %s AND status = 'paid'", (participant["tournament_id"],))
+            paid_count = cur.fetchone()["cnt"]
+            if paid_count >= 10:
+                return {"status": "error", "message": "Турнир заполнен (10 участников)"}
+
+            cur.execute("UPDATE tournament_participants SET status = 'paid', paid_at = NOW() WHERE id = %s RETURNING *", (data.participant_id,))
             row = cur.fetchone()
-    if not row or not row.get("screenshot"):
-        return {"status": "error", "message": "Скриншот не найден"}
-    return {"status": "ok", "screenshot": row["screenshot"]}
+        conn.commit()
+    return {"status": "ok", "participant": row}
 
 
-@app.post("/api/admin/confirm")
-def admin_confirm(data: AdminAction):
+@app.post("/api/admin/tournaments/reject")
+def admin_reject(data: ParticipantAction):
     ok, err = _check_admin(data.admin_id)
     if not ok:
         return {"status": "error", "message": err}
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM matches WHERE id = %s", (data.match_id,))
-            match = cur.fetchone()
-            if not match:
-                return {"status": "error", "message": "Матч не найден"}
-            if match["status"] != "pending":
-                return {"status": "error", "message": "Матч уже обработан (" + match["status"] + ")"}
-
-            p1_id = match["player1_id"]
-            p2_id = match["player2_id"]
-            p1_result = match["player1_result"]
-
-            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (p1_id,))
-            p1 = cur.fetchone()
-            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (p2_id,))
-            p2 = cur.fetchone()
-
-            nominal_p1 = 10 if p1_result == "win" else -10
-            nominal_p2 = -nominal_p1
-
-            old_p1 = p1["duel_elo"]
-            new_p1 = max(0, old_p1 + nominal_p1)
-            actual_p1 = new_p1 - old_p1
-
-            old_p2 = p2["duel_elo"]
-            new_p2 = max(0, old_p2 + nominal_p2)
-            actual_p2 = new_p2 - old_p2
-
-            if p1_result == "win":
-                p1_win, p1_loss = 1, 0
-                p2_win, p2_loss = 0, 1
-            else:
-                p1_win, p1_loss = 0, 1
-                p2_win, p2_loss = 1, 0
-
-            cur.execute("""
-                UPDATE players
-                SET duel_elo = %s, wins_duel = wins_duel + %s, losses_duel = losses_duel + %s, matches_duel = matches_duel + 1
-                WHERE telegram_id = %s
-            """, (new_p1, p1_win, p1_loss, p1_id))
-            cur.execute("""
-                UPDATE players
-                SET duel_elo = %s, wins_duel = wins_duel + %s, losses_duel = losses_duel + %s, matches_duel = matches_duel + 1
-                WHERE telegram_id = %s
-            """, (new_p2, p2_win, p2_loss, p2_id))
-
-            cur.execute("""
-                UPDATE matches
-                SET status = 'confirmed', elo_change_p1 = %s, elo_change_p2 = %s, confirmed_at = NOW()
-                WHERE id = %s
-            """, (actual_p1, actual_p2, data.match_id))
-
+            cur.execute("DELETE FROM tournament_participants WHERE id = %s AND status = 'pending_payment' RETURNING id", (data.participant_id,))
+            row = cur.fetchone()
+            if not row:
+                return {"status": "error", "message": "Заявка не найдена или уже оплачена"}
         conn.commit()
-
-    return {
-        "status": "ok",
-        "message": "Матч #" + str(data.match_id) + " подтверждён",
-        "elo_change_p1": actual_p1,
-        "elo_change_p2": actual_p2,
-        "new_p1_elo": new_p1,
-        "new_p2_elo": new_p2,
-    }
+    return {"status": "ok"}
 
 
-@app.post("/api/admin/reject")
-def admin_reject(data: AdminAction):
+@app.post("/api/admin/tournaments/{tournament_id}/result")
+def admin_set_result(tournament_id: int, data: ResultData):
     ok, err = _check_admin(data.admin_id)
     if not ok:
         return {"status": "error", "message": err}
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM matches WHERE id = %s", (data.match_id,))
-            match = cur.fetchone()
-            if not match:
-                return {"status": "error", "message": "Матч не найден"}
-            if match["status"] != "pending":
-                return {"status": "error", "message": "Матч уже обработан (" + match["status"] + ")"}
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (tournament_id,))
+            tournament = cur.fetchone()
+            if not tournament:
+                return {"status": "error", "message": "Турнир не найден"}
+            if tournament["status"] == "finished":
+                return {"status": "error", "message": "Турнир уже завершён"}
 
-            cur.execute("UPDATE matches SET status = 'rejected', confirmed_at = NOW() WHERE id = %s", (data.match_id,))
+            for item in data.results:
+                if item.place < 1 or item.place > 10:
+                    return {"status": "error", "message": f"Место должно быть 1-10 (получено {item.place})"}
+                cur.execute("""
+                    UPDATE tournament_participants
+                    SET place = %s, prize = %s
+                    WHERE tournament_id = %s AND telegram_id = %s AND status = 'paid'
+                """, (item.place, item.prize, tournament_id, item.telegram_id))
+
+            cur.execute("UPDATE tournaments SET status = 'finished', finished_at = NOW() WHERE id = %s", (tournament_id,))
         conn.commit()
-
-    return {"status": "ok", "message": "Матч #" + str(data.match_id) + " отклонён"}
+    return {"status": "ok", "message": "Результаты сохранены, турнир завершён"}
