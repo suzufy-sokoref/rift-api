@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
+import json as _json
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -161,6 +162,11 @@ class ResultData(BaseModel):
     results: List[ResultItem]
 
 
+class TemplateSaveData(BaseModel):
+    admin_id: int
+    template: Optional[dict]
+
+
 def _check_admin(admin_id: int):
     if ADMIN_ID == 0:
         return False, "ADMIN_ID не настроен"
@@ -176,9 +182,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "1.1", "db": True}
+        return {"message": "RIFT API работает", "version": "1.2", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "1.1", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "1.2", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -302,7 +308,7 @@ def list_tournaments():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.created_at, t.finished_at,
+                SELECT t.id, t.title, t.entry_fee, t.map_name, t.map_image, t.status, t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -629,16 +635,6 @@ def admin_set_result(tournament_id: int, data: ResultData):
             cur.execute("UPDATE tournaments SET status = 'finished', finished_at = NOW() WHERE id = %s", (tournament_id,))
         conn.commit()
     return {"status": "ok", "message": "Результаты сохранены, турнир завершён"}
-
-
-# ============ TEMPLATE ============
-
-import json as _json
-
-
-class TemplateSaveData(BaseModel):
-    admin_id: int
-    template: dict
 
 
 @app.get("/api/admin/template")
