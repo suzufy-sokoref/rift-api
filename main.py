@@ -629,3 +629,50 @@ def admin_set_result(tournament_id: int, data: ResultData):
             cur.execute("UPDATE tournaments SET status = 'finished', finished_at = NOW() WHERE id = %s", (tournament_id,))
         conn.commit()
     return {"status": "ok", "message": "Результаты сохранены, турнир завершён"}
+
+
+# ============ TEMPLATE ============
+
+import json as _json
+
+
+class TemplateSaveData(BaseModel):
+    admin_id: int
+    template: dict
+
+
+@app.get("/api/admin/template")
+def admin_get_template(admin_id: int):
+    ok, err = _check_admin(admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM settings WHERE key = 'tournament_template'")
+            row = cur.fetchone()
+    if not row or not row["value"]:
+        return {"status": "ok", "template": None}
+    try:
+        tmpl = _json.loads(row["value"])
+        return {"status": "ok", "template": tmpl}
+    except Exception as e:
+        return {"status": "error", "message": f"Повреждённый шаблон: {e}"}
+
+
+@app.post("/api/admin/template/save")
+def admin_save_template(data: TemplateSaveData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if not data.template:
+                cur.execute("DELETE FROM settings WHERE key = 'tournament_template'")
+            else:
+                tmpl_json = _json.dumps(data.template, ensure_ascii=False)
+                cur.execute("""
+                    INSERT INTO settings (key, value) VALUES ('tournament_template', %s)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """, (tmpl_json,))
+        conn.commit()
+    return {"status": "ok"}
