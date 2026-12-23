@@ -578,7 +578,11 @@ def admin_approve(data: ParticipantAction):
 
             cur.execute("UPDATE tournament_participants SET status = 'paid', paid_at = NOW() WHERE id = %s RETURNING *", (data.participant_id,))
             row = cur.fetchone()
+
+            cur.execute("SELECT title FROM tournaments WHERE id = %s", (participant["tournament_id"],))
+            t = cur.fetchone()
         conn.commit()
+    row["tournament_title"] = t["title"] if t else ""
     return {"status": "ok", "participant": row}
 
 
@@ -590,12 +594,16 @@ def admin_reject(data: ParticipantAction):
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM tournament_participants WHERE id = %s AND status = 'pending_payment' RETURNING id", (data.participant_id,))
+            cur.execute("DELETE FROM tournament_participants WHERE id = %s AND status = 'pending_payment' RETURNING *", (data.participant_id,))
             row = cur.fetchone()
             if not row:
                 return {"status": "error", "message": "Заявка не найдена или уже оплачена"}
+
+            cur.execute("SELECT title FROM tournaments WHERE id = %s", (row["tournament_id"],))
+            t = cur.fetchone()
         conn.commit()
-    return {"status": "ok"}
+    row["tournament_title"] = t["title"] if t else ""
+    return {"status": "ok", "participant": row}
 
 
 @app.post("/api/admin/tournaments/{tournament_id}/result")
