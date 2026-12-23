@@ -33,13 +33,17 @@ def init_db():
                         id SERIAL PRIMARY KEY,
                         title TEXT NOT NULL,
                         entry_fee INT NOT NULL DEFAULT 100,
-                        prize_pool INT NOT NULL DEFAULT 720,
-                        commission_percent INT NOT NULL DEFAULT 20,
+                        prize_pool INT NOT NULL DEFAULT 0,
+                        commission_percent INT NOT NULL DEFAULT 0,
+                        map_name TEXT,
+                        map_image TEXT,
                         status TEXT NOT NULL DEFAULT 'open',
                         created_at TIMESTAMP DEFAULT NOW(),
                         finished_at TIMESTAMP
                     );
                 """)
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS map_name TEXT;")
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS map_image TEXT;")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS tournament_participants (
                         id SERIAL PRIMARY KEY,
@@ -55,8 +59,32 @@ def init_db():
                         UNIQUE(tournament_id, telegram_id)
                     );
                 """)
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_tp_tournament ON tournament_participants(tournament_id);")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_tp_telegram ON tournament_participants(telegram_id);")
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS tournament_prizes (
+                        tournament_id INT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+                        place INT NOT NULL,
+                        prize INT NOT NULL DEFAULT 0,
+                        PRIMARY KEY (tournament_id, place)
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    );
+                """)
+                cur.execute("""
+                    INSERT INTO settings (key, value)
+                    VALUES ('payment_details', 'СБП: укажи реквизиты через /setdetails')
+                    ON CONFLICT (key) DO NOTHING;
+                """)
+                cur.execute("""
+                    INSERT INTO tournament_prizes (tournament_id, place, prize)
+                    SELECT t.id, p.place, 0
+                    FROM tournaments t
+                    CROSS JOIN (SELECT generate_series(1, 9) AS place) p
+                    ON CONFLICT (tournament_id, place) DO NOTHING;
+                """)
             conn.commit()
     except Exception as e:
         print("DB init error:", e)
@@ -82,8 +110,39 @@ class CreateTournamentData(BaseModel):
     admin_id: int
     title: str
     entry_fee: int = 100
-    prize_pool: int = 720
-    commission_percent: int = 20
+    map_name: Optional[str] = None
+    map_image: Optional[str] = None
+
+
+class UpdateTournamentData(BaseModel):
+    admin_id: int
+    tournament_id: int
+    title: Optional[str] = None
+    entry_fee: Optional[int] = None
+    map_name: Optional[str] = None
+    map_image: Optional[str] = None
+
+
+class DeleteTournamentData(BaseModel):
+    admin_id: int
+    tournament_id: int
+
+
+class PrizeItem(BaseModel):
+    place: int
+    prize: int
+
+
+class SetPrizesData(BaseModel):
+    admin_id: int
+    tournament_id: int
+    prizes: List[PrizeItem]
+
+
+class SetSettingData(BaseModel):
+    admin_id: int
+    key: str
+    value: str
 
 
 class ParticipantAction(BaseModel):
@@ -94,7 +153,7 @@ class ParticipantAction(BaseModel):
 class ResultItem(BaseModel):
     telegram_id: int
     place: int
-    prize: int = 0
+    prize: Optional[int] = None
 
 
 class ResultData(BaseModel):
@@ -117,9 +176,36 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "1.0", "db": True}
+        return {"message": "RIFT API работает", "version": "1.1", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "1.0", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "1.1", "db": False, "error": str(e)}
+
+
+@app.get("/api/settings")
+def get_settings():
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM settings")
+            rows = cur.fetchall()
+    result = {}
+    for r in rows:
+        result[r["key"]] = r["value"]
+    return {"settings": result}
+
+
+@app.post("/api/admin/settings")
+def admin_set_setting(data: SetSettingData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO settings (key, value) VALUES (%s, %s)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """, (data.key, data.value))
+        conn.commit()
+    return {"status": "ok"}
 
 
 @app.post("/api/register")
@@ -216,7 +302,7 @@ def list_tournaments():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT t.*,
+                SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -248,7 +334,19 @@ def get_tournament(tournament_id: int):
                 ORDER BY tp.place NULLS LAST, tp.prize DESC, tp.joined_at ASC
             """, (tournament_id,))
             participants = cur.fetchall()
-    return {"status": "ok", "tournament": tournament, "participants": participants}
+
+            cur.execute("""
+                SELECT place, prize FROM tournament_prizes
+                WHERE tournament_id = %s ORDER BY place ASC
+            """, (tournament_id,))
+            prizes = cur.fetchall()
+
+    return {
+        "status": "ok",
+        "tournament": tournament,
+        "participants": participants,
+        "prizes": prizes,
+    }
 
 
 @app.post("/api/tournaments/{tournament_id}/join")
@@ -264,8 +362,8 @@ def join_tournament(tournament_id: int, data: JoinData):
 
             cur.execute("SELECT COUNT(*) AS cnt FROM tournament_participants WHERE tournament_id = %s AND status = 'paid'", (tournament_id,))
             paid_count = cur.fetchone()["cnt"]
-            if paid_count >= 10:
-                return {"status": "error", "message": "Турнир заполнен"}
+            if paid_count >= 9:
+                return {"status": "error", "message": "Турнир заполнен (9 участников)"}
 
             cur.execute("SELECT * FROM players WHERE telegram_id = %s", (data.telegram_id,))
             if not cur.fetchone():
@@ -308,13 +406,109 @@ def admin_create_tournament(data: CreateTournamentData):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                INSERT INTO tournaments (title, entry_fee, prize_pool, commission_percent, status)
-                VALUES (%s, %s, %s, %s, 'open')
+                INSERT INTO tournaments (title, entry_fee, map_name, map_image, prize_pool, commission_percent, status)
+                VALUES (%s, %s, %s, %s, 0, 0, 'open')
                 RETURNING *;
-            """, (data.title.strip(), data.entry_fee, data.prize_pool, data.commission_percent))
+            """, (data.title.strip(), data.entry_fee, data.map_name, data.map_image))
             tournament = cur.fetchone()
+
+            for place in range(1, 10):
+                cur.execute("""
+                    INSERT INTO tournament_prizes (tournament_id, place, prize)
+                    VALUES (%s, %s, 0)
+                """, (tournament["id"], place))
         conn.commit()
+    tournament.pop("map_image", None)
     return {"status": "ok", "tournament": tournament}
+
+
+@app.post("/api/admin/tournaments/update")
+def admin_update_tournament(data: UpdateTournamentData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            tournament = cur.fetchone()
+            if not tournament:
+                return {"status": "error", "message": "Турнир не найден"}
+
+            updates = []
+            params = []
+            if data.title is not None:
+                updates.append("title = %s")
+                params.append(data.title.strip())
+            if data.entry_fee is not None:
+                updates.append("entry_fee = %s")
+                params.append(data.entry_fee)
+            if data.map_name is not None:
+                updates.append("map_name = %s")
+                params.append(data.map_name)
+            if data.map_image is not None:
+                updates.append("map_image = %s")
+                params.append(data.map_image)
+
+            if not updates:
+                return {"status": "error", "message": "Нечего обновлять"}
+
+            params.append(data.tournament_id)
+            cur.execute(
+                f"UPDATE tournaments SET {', '.join(updates)} WHERE id = %s RETURNING *",
+                params
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    updated.pop("map_image", None)
+    return {"status": "ok", "tournament": updated}
+
+
+@app.post("/api/admin/tournaments/delete")
+def admin_delete_tournament(data: DeleteTournamentData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            t = cur.fetchone()
+            if not t:
+                return {"status": "error", "message": "Турнир не найден"}
+            if t["status"] == "finished":
+                return {"status": "error", "message": "Нельзя удалять завершённый турнир"}
+
+            cur.execute("DELETE FROM tournaments WHERE id = %s RETURNING id, title", (data.tournament_id,))
+            row = cur.fetchone()
+        conn.commit()
+    return {"status": "ok", "message": f"Турнир #{row['id']} «{row['title']}» удалён"}
+
+
+@app.post("/api/admin/tournaments/prizes")
+def admin_set_prizes(data: SetPrizesData):
+    ok, err = _check_admin(data.admin_id)
+    if not ok:
+        return {"status": "error", "message": err}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            if not cur.fetchone():
+                return {"status": "error", "message": "Турнир не найден"}
+
+            for p in data.prizes:
+                if p.place < 1 or p.place > 9:
+                    return {"status": "error", "message": "Место должно быть 1-9"}
+                if p.prize < 0:
+                    return {"status": "error", "message": "Приз не может быть отрицательным"}
+                cur.execute("""
+                    INSERT INTO tournament_prizes (tournament_id, place, prize)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (tournament_id, place) DO UPDATE SET prize = EXCLUDED.prize
+                """, (data.tournament_id, p.place, p.prize))
+        conn.commit()
+    return {"status": "ok", "message": "Призы обновлены"}
 
 
 @app.get("/api/admin/tournaments")
@@ -326,7 +520,7 @@ def admin_list_tournaments(admin_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT t.*,
+                SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -373,8 +567,8 @@ def admin_approve(data: ParticipantAction):
 
             cur.execute("SELECT COUNT(*) AS cnt FROM tournament_participants WHERE tournament_id = %s AND status = 'paid'", (participant["tournament_id"],))
             paid_count = cur.fetchone()["cnt"]
-            if paid_count >= 10:
-                return {"status": "error", "message": "Турнир заполнен (10 участников)"}
+            if paid_count >= 9:
+                return {"status": "error", "message": "Турнир заполнен (9 участников)"}
 
             cur.execute("UPDATE tournament_participants SET status = 'paid', paid_at = NOW() WHERE id = %s RETURNING *", (data.participant_id,))
             row = cur.fetchone()
@@ -414,13 +608,23 @@ def admin_set_result(tournament_id: int, data: ResultData):
                 return {"status": "error", "message": "Турнир уже завершён"}
 
             for item in data.results:
-                if item.place < 1 or item.place > 10:
-                    return {"status": "error", "message": f"Место должно быть 1-10 (получено {item.place})"}
+                if item.place < 1 or item.place > 9:
+                    return {"status": "error", "message": f"Место должно быть 1-9 (получено {item.place})"}
+
+                prize_value = item.prize
+                if prize_value is None:
+                    cur.execute(
+                        "SELECT prize FROM tournament_prizes WHERE tournament_id = %s AND place = %s",
+                        (tournament_id, item.place)
+                    )
+                    pr = cur.fetchone()
+                    prize_value = pr["prize"] if pr else 0
+
                 cur.execute("""
                     UPDATE tournament_participants
                     SET place = %s, prize = %s
                     WHERE tournament_id = %s AND telegram_id = %s AND status = 'paid'
-                """, (item.place, item.prize, tournament_id, item.telegram_id))
+                """, (item.place, prize_value, tournament_id, item.telegram_id))
 
             cur.execute("UPDATE tournaments SET status = 'finished', finished_at = NOW() WHERE id = %s", (tournament_id,))
         conn.commit()
