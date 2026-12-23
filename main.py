@@ -1,14 +1,22 @@
 import os
+import time
+import json as _json
+import hmac
+import hashlib
 import psycopg
+from urllib.parse import parse_qsl
 from psycopg.rows import dict_row
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
-import json as _json
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+
+if not BOT_TOKEN:
+    print("WARNING: BOT_TOKEN not set, auth will fail")
 
 app = FastAPI(title="RIFT API")
 
@@ -97,10 +105,67 @@ def init_db():
 init_db()
 
 
+# ============ AUTH ============
+
+def verify_init_data(init_data: str, max_age: int = 86400):
+    """Проверяет Telegram WebApp initData. Возвращает user dict или None."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    except Exception:
+        return None
+
+    hash_value = parsed.pop("hash", None)
+    if not hash_value:
+        return None
+
+    auth_date = parsed.get("auth_date")
+    if not auth_date:
+        return None
+    try:
+        auth_ts = int(auth_date)
+    except ValueError:
+        return None
+    if time.time() - auth_ts > max_age:
+        return None
+
+    data_check_arr = sorted(f"{k}={v}" for k, v in parsed.items())
+    data_check_string = "\n".join(data_check_arr)
+
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(computed_hash, hash_value):
+        return None
+
+    user_raw = parsed.get("user")
+    if not user_raw:
+        return None
+    try:
+        return _json.loads(user_raw)
+    except Exception:
+        return None
+
+
+def current_user(x_init_data: Optional[str] = Header(None, alias="X-Init-Data")):
+    if not x_init_data:
+        raise HTTPException(status_code=401, detail="Missing X-Init-Data header")
+    user = verify_init_data(x_init_data)
+    if not user or "id" not in user:
+        raise HTTPException(status_code=401, detail="Invalid initData")
+    return user
+
+
+def require_admin(x_bot_token: Optional[str] = Header(None, alias="X-Bot-Token")):
+    if not x_bot_token or x_bot_token != BOT_TOKEN:
+        raise HTTPException(status_code=403, detail="Admin only")
+    return True
+
+
+# ============ MODELS ============
+
 class RegisterData(BaseModel):
-    telegram_id: int
-    username: Optional[str] = None
-    first_name: Optional[str] = None
     bs_nick: str
     bs_tag: str
 
@@ -110,12 +175,10 @@ class PayoutData(BaseModel):
 
 
 class JoinData(BaseModel):
-    telegram_id: int
     payment_sender_name: Optional[str] = None
 
 
 class CreateTournamentData(BaseModel):
-    admin_id: int
     title: str
     entry_fee: int = 100
     map_name: Optional[str] = None
@@ -123,7 +186,6 @@ class CreateTournamentData(BaseModel):
 
 
 class UpdateTournamentData(BaseModel):
-    admin_id: int
     tournament_id: int
     title: Optional[str] = None
     entry_fee: Optional[int] = None
@@ -132,7 +194,6 @@ class UpdateTournamentData(BaseModel):
 
 
 class DeleteTournamentData(BaseModel):
-    admin_id: int
     tournament_id: int
 
 
@@ -142,19 +203,16 @@ class PrizeItem(BaseModel):
 
 
 class SetPrizesData(BaseModel):
-    admin_id: int
     tournament_id: int
     prizes: List[PrizeItem]
 
 
 class SetSettingData(BaseModel):
-    admin_id: int
     key: str
     value: str
 
 
 class ParticipantAction(BaseModel):
-    admin_id: int
     participant_id: int
 
 
@@ -165,28 +223,19 @@ class ResultItem(BaseModel):
 
 
 class ResultData(BaseModel):
-    admin_id: int
     results: List[ResultItem]
     force: bool = False
 
 
 class TemplateSaveData(BaseModel):
-    admin_id: int
     template: Optional[dict]
 
 
 class StartNotifiedData(BaseModel):
-    admin_id: int
     tournament_id: int
 
 
-def _check_admin(admin_id: int):
-    if ADMIN_ID == 0:
-        return False, "ADMIN_ID не настроен"
-    if admin_id != ADMIN_ID:
-        return False, "Нет прав"
-    return True, None
-
+# ============ PUBLIC ============
 
 @app.get("/api/hello")
 def hello():
@@ -195,9 +244,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "1.3", "db": True}
+        return {"message": "RIFT API работает", "version": "2.0", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "1.3", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.0", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -210,56 +259,6 @@ def get_settings():
     for r in rows:
         result[r["key"]] = r["value"]
     return {"settings": result}
-
-
-@app.post("/api/admin/settings")
-def admin_set_setting(data: SetSettingData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO settings (key, value) VALUES (%s, %s)
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-            """, (data.key, data.value))
-        conn.commit()
-    return {"status": "ok"}
-
-
-@app.post("/api/register")
-def register(data: RegisterData):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO players (telegram_id, username, first_name, bs_nick, bs_tag)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (telegram_id) DO UPDATE SET
-                    username = EXCLUDED.username,
-                    first_name = EXCLUDED.first_name,
-                    bs_nick = EXCLUDED.bs_nick,
-                    bs_tag = EXCLUDED.bs_tag
-                RETURNING *;
-            """, (data.telegram_id, data.username, data.first_name, data.bs_nick, data.bs_tag))
-            player = cur.fetchone()
-        conn.commit()
-    return {"status": "ok", "player": player}
-
-
-@app.post("/api/player/{telegram_id}/payout")
-def save_payout(telegram_id: int, data: PayoutData):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE players SET payout_details = %s
-                WHERE telegram_id = %s
-                RETURNING telegram_id;
-            """, (data.payout_details.strip(), telegram_id))
-            row = cur.fetchone()
-            if not row:
-                return {"status": "error", "message": "Игрок не найден"}
-        conn.commit()
-    return {"status": "ok"}
 
 
 def _player_stats(cur, telegram_id: int):
@@ -282,18 +281,6 @@ def _player_stats(cur, telegram_id: int):
         "top3_percent": top3_percent,
         "total_earned": earned,
     }
-
-
-@app.get("/api/player/{telegram_id}")
-def get_player(telegram_id: int):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (telegram_id,))
-            player = cur.fetchone()
-            if not player:
-                return {"status": "not_found"}
-            stats = _player_stats(cur, telegram_id)
-    return {"status": "ok", "player": player, "stats": stats}
 
 
 @app.get("/api/ranking")
@@ -362,7 +349,10 @@ def get_tournament(tournament_id: int):
                 return {"status": "error", "message": "Турнир не найден"}
 
             cur.execute("""
-                SELECT tp.*, p.bs_nick, p.bs_tag
+                SELECT tp.id, tp.tournament_id, tp.telegram_id, tp.status,
+                       tp.payment_sender_name, tp.place, tp.prize,
+                       tp.is_admin, tp.joined_at, tp.paid_at,
+                       p.bs_nick, p.bs_tag
                 FROM tournament_participants tp
                 JOIN players p ON p.telegram_id = tp.telegram_id
                 WHERE tp.tournament_id = %s
@@ -384,8 +374,79 @@ def get_tournament(tournament_id: int):
     }
 
 
+@app.get("/api/player/{telegram_id}")
+def get_player_public(telegram_id: int):
+    """Публичный профиль (без приватных реквизитов)."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT telegram_id, username, first_name, bs_nick, bs_tag, created_at
+                FROM players WHERE telegram_id = %s
+            """, (telegram_id,))
+            player = cur.fetchone()
+            if not player:
+                return {"status": "not_found"}
+            stats = _player_stats(cur, telegram_id)
+    return {"status": "ok", "player": player, "stats": stats}
+
+
+# ============ USER (X-Init-Data) ============
+
+@app.get("/api/me")
+def get_me(user: dict = Depends(current_user)):
+    telegram_id = user["id"]
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (telegram_id,))
+            player = cur.fetchone()
+            if not player:
+                return {"status": "not_found"}
+            stats = _player_stats(cur, telegram_id)
+    return {"status": "ok", "player": player, "stats": stats}
+
+
+@app.post("/api/register")
+def register(data: RegisterData, user: dict = Depends(current_user)):
+    telegram_id = user["id"]
+    username = user.get("username")
+    first_name = user.get("first_name")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO players (telegram_id, username, first_name, bs_nick, bs_tag)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (telegram_id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name,
+                    bs_nick = EXCLUDED.bs_nick,
+                    bs_tag = EXCLUDED.bs_tag
+                RETURNING *;
+            """, (telegram_id, username, first_name, data.bs_nick, data.bs_tag))
+            player = cur.fetchone()
+        conn.commit()
+    return {"status": "ok", "player": player}
+
+
+@app.post("/api/me/payout")
+def save_payout(data: PayoutData, user: dict = Depends(current_user)):
+    telegram_id = user["id"]
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE players SET payout_details = %s
+                WHERE telegram_id = %s
+                RETURNING telegram_id;
+            """, (data.payout_details.strip(), telegram_id))
+            row = cur.fetchone()
+            if not row:
+                return {"status": "error", "message": "Игрок не найден"}
+        conn.commit()
+    return {"status": "ok"}
+
+
 @app.post("/api/tournaments/{tournament_id}/join")
-def join_tournament(tournament_id: int, data: JoinData):
+def join_tournament(tournament_id: int, data: JoinData, user: dict = Depends(current_user)):
+    telegram_id = user["id"]
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournaments WHERE id = %s", (tournament_id,))
@@ -400,23 +461,23 @@ def join_tournament(tournament_id: int, data: JoinData):
             if paid_count >= 9:
                 return {"status": "error", "message": "Турнир заполнен (9 участников)"}
 
-            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (data.telegram_id,))
+            cur.execute("SELECT * FROM players WHERE telegram_id = %s", (telegram_id,))
             if not cur.fetchone():
                 return {"status": "error", "message": "Сначала зарегистрируйся"}
 
-            cur.execute("SELECT * FROM tournament_participants WHERE tournament_id = %s AND telegram_id = %s", (tournament_id, data.telegram_id))
+            cur.execute("SELECT * FROM tournament_participants WHERE tournament_id = %s AND telegram_id = %s", (tournament_id, telegram_id))
             if cur.fetchone():
                 return {"status": "error", "message": "Ты уже записан на этот турнир"}
 
-            is_admin = (data.telegram_id == ADMIN_ID)
+            is_admin = (telegram_id == ADMIN_ID)
 
             if is_admin:
                 cur.execute("""
                     INSERT INTO tournament_participants
                         (tournament_id, telegram_id, status, is_admin, paid_at)
                     VALUES (%s, %s, 'paid', TRUE, NOW())
-                    RETURNING *;
-                """, (tournament_id, data.telegram_id))
+                    RETURNING id, tournament_id, telegram_id, status, payment_sender_name, place, prize, is_admin;
+                """, (tournament_id, telegram_id))
             else:
                 if not data.payment_sender_name or len(data.payment_sender_name.strip()) < 2:
                     return {"status": "error", "message": "Укажи имя и первую букву фамилии отправителя перевода"}
@@ -424,20 +485,30 @@ def join_tournament(tournament_id: int, data: JoinData):
                     INSERT INTO tournament_participants
                         (tournament_id, telegram_id, status, payment_sender_name)
                     VALUES (%s, %s, 'pending_payment', %s)
-                    RETURNING *;
-                """, (tournament_id, data.telegram_id, data.payment_sender_name.strip()))
+                    RETURNING id, tournament_id, telegram_id, status, payment_sender_name, place, prize, is_admin;
+                """, (tournament_id, telegram_id, data.payment_sender_name.strip()))
 
             participant = cur.fetchone()
         conn.commit()
     return {"status": "ok", "participant": participant}
 
 
-@app.post("/api/admin/tournaments/create")
-def admin_create_tournament(data: CreateTournamentData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
+# ============ ADMIN (X-Bot-Token) ============
 
+@app.post("/api/admin/settings")
+def admin_set_setting(data: SetSettingData, _: bool = Depends(require_admin)):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO settings (key, value) VALUES (%s, %s)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """, (data.key, data.value))
+        conn.commit()
+    return {"status": "ok"}
+
+
+@app.post("/api/admin/tournaments/create")
+def admin_create_tournament(data: CreateTournamentData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -458,11 +529,7 @@ def admin_create_tournament(data: CreateTournamentData):
 
 
 @app.post("/api/admin/tournaments/update")
-def admin_update_tournament(data: UpdateTournamentData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_update_tournament(data: UpdateTournamentData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
@@ -500,11 +567,7 @@ def admin_update_tournament(data: UpdateTournamentData):
 
 
 @app.post("/api/admin/tournaments/delete")
-def admin_delete_tournament(data: DeleteTournamentData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_delete_tournament(data: DeleteTournamentData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
@@ -521,11 +584,7 @@ def admin_delete_tournament(data: DeleteTournamentData):
 
 
 @app.post("/api/admin/tournaments/prizes")
-def admin_set_prizes(data: SetPrizesData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_set_prizes(data: SetPrizesData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
@@ -547,11 +606,7 @@ def admin_set_prizes(data: SetPrizesData):
 
 
 @app.get("/api/admin/tournaments")
-def admin_list_tournaments(admin_id: int):
-    ok, err = _check_admin(admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_list_tournaments(_: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -569,11 +624,7 @@ def admin_list_tournaments(admin_id: int):
 
 
 @app.get("/api/admin/tournaments/{tournament_id}/participants")
-def admin_tournament_participants(tournament_id: int, admin_id: int):
-    ok, err = _check_admin(admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_tournament_participants(tournament_id: int, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -588,11 +639,7 @@ def admin_tournament_participants(tournament_id: int, admin_id: int):
 
 
 @app.post("/api/admin/tournaments/approve")
-def admin_approve(data: ParticipantAction):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_approve(data: ParticipantAction, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournament_participants WHERE id = %s AND status = 'pending_payment'", (data.participant_id,))
@@ -616,11 +663,7 @@ def admin_approve(data: ParticipantAction):
 
 
 @app.post("/api/admin/tournaments/reject")
-def admin_reject(data: ParticipantAction):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_reject(data: ParticipantAction, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM tournament_participants WHERE id = %s AND status = 'pending_payment' RETURNING *", (data.participant_id,))
@@ -636,11 +679,7 @@ def admin_reject(data: ParticipantAction):
 
 
 @app.post("/api/admin/tournaments/{tournament_id}/result")
-def admin_set_result(tournament_id: int, data: ResultData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_set_result(tournament_id: int, data: ResultData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tournaments WHERE id = %s", (tournament_id,))
@@ -681,11 +720,7 @@ def admin_set_result(tournament_id: int, data: ResultData):
 
 
 @app.get("/api/admin/tournaments/{tournament_id}/payouts")
-def admin_payouts(tournament_id: int, admin_id: int):
-    ok, err = _check_admin(admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_payouts(tournament_id: int, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -701,11 +736,7 @@ def admin_payouts(tournament_id: int, admin_id: int):
 
 
 @app.post("/api/admin/tournaments/start_notified")
-def admin_mark_started(data: StartNotifiedData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
-
+def admin_mark_started(data: StartNotifiedData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE tournaments SET start_notified = TRUE WHERE id = %s", (data.tournament_id,))
@@ -714,10 +745,7 @@ def admin_mark_started(data: StartNotifiedData):
 
 
 @app.get("/api/admin/template")
-def admin_get_template(admin_id: int):
-    ok, err = _check_admin(admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
+def admin_get_template(_: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT value FROM settings WHERE key = 'tournament_template'")
@@ -732,10 +760,7 @@ def admin_get_template(admin_id: int):
 
 
 @app.post("/api/admin/template/save")
-def admin_save_template(data: TemplateSaveData):
-    ok, err = _check_admin(data.admin_id)
-    if not ok:
-        return {"status": "error", "message": err}
+def admin_save_template(data: TemplateSaveData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             if not data.template:
