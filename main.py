@@ -51,6 +51,7 @@ def init_db():
                         lobby_id TEXT,
                         lobby_link TEXT,
                         lobby_created_at TIMESTAMP,
+                        start_at TIMESTAMP,
                         status TEXT NOT NULL DEFAULT 'open',
                         start_notified BOOLEAN NOT NULL DEFAULT FALSE,
                         created_at TIMESTAMP DEFAULT NOW(),
@@ -62,6 +63,7 @@ def init_db():
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_id TEXT;")
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_link TEXT;")
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_created_at TIMESTAMP;")
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS start_at TIMESTAMP;")
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS start_notified BOOLEAN NOT NULL DEFAULT FALSE;")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS tournament_participants (
@@ -116,7 +118,6 @@ init_db()
 # ============ SUBSCRIPTION CHECK ============
 
 async def check_subscription(telegram_id: int) -> bool:
-    """Проверяет подписку пользователя на канал через Telegram Bot API."""
     if not BOT_TOKEN or not CHANNEL_USERNAME:
         return True
     try:
@@ -127,7 +128,7 @@ async def check_subscription(telegram_id: int) -> bool:
             )
             data = r.json()
             if not data.get("ok"):
-                return True  # на ошибках не блокируем
+                return True
             result = data.get("result") or {}
             status = result.get("status")
             if status in ("creator", "administrator", "member"):
@@ -137,7 +138,7 @@ async def check_subscription(telegram_id: int) -> bool:
             return False
     except Exception as e:
         print("check_subscription error:", e)
-        return True  # на сетевых ошибках не блокируем
+        return True
 
 
 # ============ AUTH ============
@@ -217,6 +218,7 @@ class CreateTournamentData(BaseModel):
     entry_fee: int = 100
     map_name: Optional[str] = None
     map_image: Optional[str] = None
+    start_at: Optional[str] = None
 
 
 class UpdateTournamentData(BaseModel):
@@ -225,6 +227,7 @@ class UpdateTournamentData(BaseModel):
     entry_fee: Optional[int] = None
     map_name: Optional[str] = None
     map_image: Optional[str] = None
+    start_at: Optional[str] = None
 
 
 class DeleteTournamentData(BaseModel):
@@ -284,9 +287,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "2.2", "db": True}
+        return {"message": "RIFT API работает", "version": "2.3", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "2.2", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.3", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -375,7 +378,7 @@ def list_tournaments():
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT t.id, t.title, t.entry_fee, t.map_name, t.map_image,
-                       t.lobby_id, t.status, t.created_at, t.finished_at,
+                       t.lobby_id, t.status, t.start_at, t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -559,13 +562,15 @@ def admin_set_setting(data: SetSettingData, _: bool = Depends(require_admin)):
 
 @app.post("/api/admin/tournaments/create")
 def admin_create_tournament(data: CreateTournamentData, _: bool = Depends(require_admin)):
+    start_at_val = data.start_at if data.start_at else None
+
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                INSERT INTO tournaments (title, entry_fee, map_name, map_image, prize_pool, commission_percent, status)
-                VALUES (%s, %s, %s, %s, 0, 0, 'open')
+                INSERT INTO tournaments (title, entry_fee, map_name, map_image, start_at, prize_pool, commission_percent, status)
+                VALUES (%s, %s, %s, %s, %s, 0, 0, 'open')
                 RETURNING *;
-            """, (data.title.strip(), data.entry_fee, data.map_name, data.map_image))
+            """, (data.title.strip(), data.entry_fee, data.map_name, data.map_image, start_at_val))
             tournament = cur.fetchone()
 
             for place in range(1, 10):
@@ -601,6 +606,9 @@ def admin_update_tournament(data: UpdateTournamentData, _: bool = Depends(requir
             if data.map_image is not None:
                 updates.append("map_image = %s")
                 params.append(data.map_image)
+            if data.start_at is not None:
+                updates.append("start_at = %s")
+                params.append(data.start_at if data.start_at != "" else None)
 
             if not updates:
                 return {"status": "error", "message": "Нечего обновлять"}
@@ -661,7 +669,7 @@ def admin_list_tournaments(_: bool = Depends(require_admin)):
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.start_notified,
-                       t.lobby_id, t.lobby_created_at,
+                       t.lobby_id, t.lobby_created_at, t.start_at,
                        t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
