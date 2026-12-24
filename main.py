@@ -95,6 +95,8 @@ def init_db():
                     );
                 """)
                 cur.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS payout_details TEXT;")
+                cur.execute("ALTER TABLE tournament_participants ADD COLUMN IF NOT EXISTS prize_paid BOOLEAN NOT NULL DEFAULT FALSE;")
+                cur.execute("ALTER TABLE tournament_participants ADD COLUMN IF NOT EXISTS prize_paid_at TIMESTAMP;")
                 cur.execute("""
                     INSERT INTO settings (key, value)
                     VALUES ('payment_details', 'СБП: укажи реквизиты через /setdetails')
@@ -283,6 +285,12 @@ class LobbyData(BaseModel):
     lobby_link: Optional[str] = None
 
 
+class MarkPaidData(BaseModel):
+    tournament_id: int
+    place: int
+    paid: bool = True
+
+
 # ============ PUBLIC ============
 
 @app.get("/api/hello")
@@ -292,9 +300,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "2.4", "db": True}
+        return {"message": "RIFT API работает", "version": "2.5", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "2.4", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.5", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -410,6 +418,7 @@ def get_tournament(tournament_id: int):
             cur.execute("""
                 SELECT tp.id, tp.tournament_id, tp.telegram_id, tp.status,
                        tp.payment_sender_name, tp.place, tp.prize,
+                       tp.prize_paid, tp.prize_paid_at,
                        tp.is_admin, tp.joined_at, tp.paid_at,
                        p.bs_nick, p.bs_tag
                 FROM tournament_participants tp
@@ -833,7 +842,7 @@ def admin_payouts(tournament_id: int, _: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT tp.telegram_id, tp.place, tp.prize,
+                SELECT tp.telegram_id, tp.place, tp.prize, tp.prize_paid, tp.prize_paid_at,
                        p.bs_nick, p.bs_tag, p.payout_details
                 FROM tournament_participants tp
                 JOIN players p ON p.telegram_id = tp.telegram_id
@@ -842,6 +851,47 @@ def admin_payouts(tournament_id: int, _: bool = Depends(require_admin)):
             """, (tournament_id,))
             rows = cur.fetchall()
     return {"status": "ok", "payouts": rows}
+
+
+@app.post("/api/admin/tournaments/mark_paid")
+def admin_mark_paid(data: MarkPaidData, _: bool = Depends(require_admin)):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            if not cur.fetchone():
+                return {"status": "error", "message": "Турнир не найден"}
+
+            if data.paid:
+                cur.execute("""
+                    UPDATE tournament_participants
+                    SET prize_paid = TRUE, prize_paid_at = NOW()
+                    WHERE tournament_id = %s AND place = %s
+                    RETURNING telegram_id, place, prize
+                """, (data.tournament_id, data.place))
+            else:
+                cur.execute("""
+                    UPDATE tournament_participants
+                    SET prize_paid = FALSE, prize_paid_at = NULL
+                    WHERE tournament_id = %s AND place = %s
+                    RETURNING telegram_id, place, prize
+                """, (data.tournament_id, data.place))
+
+            row = cur.fetchone()
+            if not row:
+                return {"status": "error", "message": f"Участник с местом {data.place} не найден"}
+
+            cur.execute("SELECT bs_nick FROM players WHERE telegram_id = %s", (row["telegram_id"],))
+            p = cur.fetchone()
+        conn.commit()
+
+    return {
+        "status": "ok",
+        "telegram_id": row["telegram_id"],
+        "place": row["place"],
+        "prize": row["prize"],
+        "bs_nick": p["bs_nick"] if p else "",
+        "paid": data.paid,
+    }
 
 
 @app.post("/api/admin/tournaments/start_notified")
