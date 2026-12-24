@@ -234,6 +234,11 @@ class DeleteTournamentData(BaseModel):
     tournament_id: int
 
 
+class CancelTournamentData(BaseModel):
+    tournament_id: int
+    reason: Optional[str] = None
+
+
 class PrizeItem(BaseModel):
     place: int
     prize: int
@@ -287,9 +292,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "2.3", "db": True}
+        return {"message": "RIFT API работает", "version": "2.4", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "2.3", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.4", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -385,7 +390,7 @@ def list_tournaments():
                         WHERE tp.tournament_id = t.id AND tp.status = 'pending_payment') AS pending_count
                 FROM tournaments t
                 ORDER BY
-                    CASE WHEN t.status = 'open' THEN 0 ELSE 1 END,
+                    CASE WHEN t.status = 'open' THEN 0 WHEN t.status = 'cancelled' THEN 2 ELSE 1 END,
                     t.created_at DESC
                 LIMIT 20
             """)
@@ -641,6 +646,46 @@ def admin_delete_tournament(data: DeleteTournamentData, _: bool = Depends(requir
     return {"status": "ok", "message": f"Турнир #{row['id']} «{row['title']}» удалён"}
 
 
+@app.post("/api/admin/tournaments/cancel")
+def admin_cancel_tournament(data: CancelTournamentData, _: bool = Depends(require_admin)):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            t = cur.fetchone()
+            if not t:
+                return {"status": "error", "message": "Турнир не найден"}
+            if t["status"] == "finished":
+                return {"status": "error", "message": "Нельзя отменить завершённый турнир"}
+            if t["status"] == "cancelled":
+                return {"status": "error", "message": "Турнир уже отменён"}
+
+            cur.execute(
+                "UPDATE tournaments SET status = 'cancelled', finished_at = NOW() WHERE id = %s RETURNING id, title",
+                (data.tournament_id,)
+            )
+            row = cur.fetchone()
+
+            cur.execute("""
+                SELECT tp.telegram_id, p.bs_nick
+                FROM tournament_participants tp
+                JOIN players p ON p.telegram_id = tp.telegram_id
+                WHERE tp.tournament_id = %s AND tp.status = 'paid'
+            """, (data.tournament_id,))
+            participants = cur.fetchall()
+        conn.commit()
+
+    return {
+        "status": "ok",
+        "tournament_id": row["id"],
+        "title": row["title"],
+        "reason": data.reason,
+        "participants": [
+            {"telegram_id": p["telegram_id"], "bs_nick": p["bs_nick"]}
+            for p in participants
+        ]
+    }
+
+
 @app.post("/api/admin/tournaments/prizes")
 def admin_set_prizes(data: SetPrizesData, _: bool = Depends(require_admin)):
     with get_conn() as conn:
@@ -676,7 +721,9 @@ def admin_list_tournaments(_: bool = Depends(require_admin)):
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'pending_payment') AS pending_count
                 FROM tournaments t
-                ORDER BY CASE WHEN t.status = 'open' THEN 0 ELSE 1 END, t.created_at DESC
+                ORDER BY
+                    CASE WHEN t.status = 'open' THEN 0 WHEN t.status = 'cancelled' THEN 2 ELSE 1 END,
+                    t.created_at DESC
                 LIMIT 30
             """)
             rows = cur.fetchall()
@@ -746,6 +793,8 @@ def admin_set_result(tournament_id: int, data: ResultData, _: bool = Depends(req
             tournament = cur.fetchone()
             if not tournament:
                 return {"status": "error", "message": "Турнир не найден"}
+            if tournament["status"] == "cancelled":
+                return {"status": "error", "message": "Турнир отменён — результаты ввести нельзя"}
             if tournament["status"] == "finished" and not data.force:
                 return {"status": "error", "message": "Турнир уже завершён. Для изменения: force=true"}
 
@@ -817,6 +866,8 @@ def admin_set_lobby(data: LobbyData, _: bool = Depends(require_admin)):
                 return {"status": "error", "message": "Турнир не найден"}
             if t["status"] == "finished":
                 return {"status": "error", "message": "Турнир уже завершён"}
+            if t["status"] == "cancelled":
+                return {"status": "error", "message": "Турнир отменён"}
 
             cur.execute("""
                 UPDATE tournaments
