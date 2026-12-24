@@ -3,6 +3,7 @@ import time
 import json as _json
 import hmac
 import hashlib
+import httpx
 import psycopg
 from urllib.parse import parse_qsl
 from psycopg.rows import dict_row
@@ -14,6 +15,7 @@ from typing import List, Optional
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "RIFTBS")
 
 if not BOT_TOKEN:
     print("WARNING: BOT_TOKEN not set, auth will fail")
@@ -46,6 +48,9 @@ def init_db():
                         commission_percent INT NOT NULL DEFAULT 0,
                         map_name TEXT,
                         map_image TEXT,
+                        lobby_id TEXT,
+                        lobby_link TEXT,
+                        lobby_created_at TIMESTAMP,
                         status TEXT NOT NULL DEFAULT 'open',
                         start_notified BOOLEAN NOT NULL DEFAULT FALSE,
                         created_at TIMESTAMP DEFAULT NOW(),
@@ -54,6 +59,9 @@ def init_db():
                 """)
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS map_name TEXT;")
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS map_image TEXT;")
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_id TEXT;")
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_link TEXT;")
+                cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS lobby_created_at TIMESTAMP;")
                 cur.execute("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS start_notified BOOLEAN NOT NULL DEFAULT FALSE;")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS tournament_participants (
@@ -105,10 +113,36 @@ def init_db():
 init_db()
 
 
+# ============ SUBSCRIPTION CHECK ============
+
+async def check_subscription(telegram_id: int) -> bool:
+    """Проверяет подписку пользователя на канал через Telegram Bot API."""
+    if not BOT_TOKEN or not CHANNEL_USERNAME:
+        return True
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMember",
+                params={"chat_id": f"@{CHANNEL_USERNAME}", "user_id": telegram_id}
+            )
+            data = r.json()
+            if not data.get("ok"):
+                return True  # на ошибках не блокируем
+            result = data.get("result") or {}
+            status = result.get("status")
+            if status in ("creator", "administrator", "member"):
+                return True
+            if status == "restricted":
+                return bool(result.get("is_member", False))
+            return False
+    except Exception as e:
+        print("check_subscription error:", e)
+        return True  # на сетевых ошибках не блокируем
+
+
 # ============ AUTH ============
 
 def verify_init_data(init_data: str, max_age: int = 86400):
-    """Проверяет Telegram WebApp initData. Возвращает user dict или None."""
     if not init_data or not BOT_TOKEN:
         return None
     try:
@@ -235,6 +269,12 @@ class StartNotifiedData(BaseModel):
     tournament_id: int
 
 
+class LobbyData(BaseModel):
+    tournament_id: int
+    lobby_id: Optional[str] = None
+    lobby_link: Optional[str] = None
+
+
 # ============ PUBLIC ============
 
 @app.get("/api/hello")
@@ -244,9 +284,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "2.0", "db": True}
+        return {"message": "RIFT API работает", "version": "2.2", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "2.0", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.2", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -259,6 +299,16 @@ def get_settings():
     for r in rows:
         result[r["key"]] = r["value"]
     return {"settings": result}
+
+
+@app.get("/api/subscription")
+async def subscription_status(user: dict = Depends(current_user)):
+    subscribed = await check_subscription(user["id"])
+    return {
+        "subscribed": subscribed,
+        "channel": CHANNEL_USERNAME,
+        "channel_url": f"https://t.me/{CHANNEL_USERNAME}"
+    }
 
 
 def _player_stats(cur, telegram_id: int):
@@ -324,7 +374,8 @@ def list_tournaments():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT t.id, t.title, t.entry_fee, t.map_name, t.map_image, t.status, t.created_at, t.finished_at,
+                SELECT t.id, t.title, t.entry_fee, t.map_name, t.map_image,
+                       t.lobby_id, t.status, t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -376,7 +427,6 @@ def get_tournament(tournament_id: int):
 
 @app.get("/api/player/{telegram_id}")
 def get_player_public(telegram_id: int):
-    """Публичный профиль (без приватных реквизитов)."""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -610,7 +660,9 @@ def admin_list_tournaments(_: bool = Depends(require_admin)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.start_notified, t.created_at, t.finished_at,
+                SELECT t.id, t.title, t.entry_fee, t.map_name, t.status, t.start_notified,
+                       t.lobby_id, t.lobby_created_at,
+                       t.created_at, t.finished_at,
                        (SELECT COUNT(*) FROM tournament_participants tp
                         WHERE tp.tournament_id = t.id AND tp.status = 'paid') AS paid_count,
                        (SELECT COUNT(*) FROM tournament_participants tp
@@ -742,6 +794,43 @@ def admin_mark_started(data: StartNotifiedData, _: bool = Depends(require_admin)
             cur.execute("UPDATE tournaments SET start_notified = TRUE WHERE id = %s", (data.tournament_id,))
         conn.commit()
     return {"status": "ok"}
+
+
+@app.post("/api/admin/tournaments/lobby")
+def admin_set_lobby(data: LobbyData, _: bool = Depends(require_admin)):
+    if not data.lobby_id and not data.lobby_link:
+        return {"status": "error", "message": "Укажи хотя бы ID лобби или ссылку"}
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tournaments WHERE id = %s", (data.tournament_id,))
+            t = cur.fetchone()
+            if not t:
+                return {"status": "error", "message": "Турнир не найден"}
+            if t["status"] == "finished":
+                return {"status": "error", "message": "Турнир уже завершён"}
+
+            cur.execute("""
+                UPDATE tournaments
+                SET lobby_id = %s, lobby_link = %s, lobby_created_at = NOW()
+                WHERE id = %s
+                RETURNING id, title
+            """, (data.lobby_id, data.lobby_link, data.tournament_id))
+            t2 = cur.fetchone()
+
+            cur.execute("""
+                SELECT telegram_id FROM tournament_participants
+                WHERE tournament_id = %s AND status = 'paid'
+            """, (data.tournament_id,))
+            participants = cur.fetchall()
+        conn.commit()
+
+    return {
+        "status": "ok",
+        "tournament_id": t2["id"],
+        "title": t2["title"],
+        "participants": [p["telegram_id"] for p in participants]
+    }
 
 
 @app.get("/api/admin/template")
