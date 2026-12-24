@@ -194,10 +194,17 @@ def current_user(x_init_data: Optional[str] = Header(None, alias="X-Init-Data"))
     return user
 
 
-def require_admin(x_bot_token: Optional[str] = Header(None, alias="X-Bot-Token")):
-    if not x_bot_token or x_bot_token != BOT_TOKEN:
-        raise HTTPException(status_code=403, detail="Admin only")
-    return True
+def require_admin(
+    x_bot_token: Optional[str] = Header(None, alias="X-Bot-Token"),
+    x_init_data: Optional[str] = Header(None, alias="X-Init-Data"),
+):
+    if x_bot_token and x_bot_token == BOT_TOKEN:
+        return True
+    if x_init_data:
+        user = verify_init_data(x_init_data)
+        if user and user.get("id") == ADMIN_ID:
+            return True
+    raise HTTPException(status_code=403, detail="Admin only")
 
 
 # ============ MODELS ============
@@ -300,9 +307,9 @@ def hello():
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
-        return {"message": "RIFT API работает", "version": "2.5", "db": True}
+        return {"message": "RIFT API работает", "version": "2.6", "db": True}
     except Exception as e:
-        return {"message": "RIFT API работает", "version": "2.5", "db": False, "error": str(e)}
+        return {"message": "RIFT API работает", "version": "2.6", "db": False, "error": str(e)}
 
 
 @app.get("/api/settings")
@@ -560,7 +567,12 @@ def join_tournament(tournament_id: int, data: JoinData, user: dict = Depends(cur
     return {"status": "ok", "participant": participant}
 
 
-# ============ ADMIN (X-Bot-Token) ============
+# ============ ADMIN (X-Bot-Token OR X-Init-Data от админа) ============
+
+@app.get("/api/admin/me")
+def admin_me(user: dict = Depends(current_user)):
+    return {"is_admin": user.get("id") == ADMIN_ID}
+
 
 @app.post("/api/admin/settings")
 def admin_set_setting(data: SetSettingData, _: bool = Depends(require_admin)):
